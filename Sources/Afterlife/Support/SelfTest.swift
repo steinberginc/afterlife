@@ -9,7 +9,7 @@ import AppKit
 /// `--stroke X Y [pen|eraser]`: draws a pressure-ramp stroke starting at global point (X, Y) in whatever
 /// app is there (top-left origin coordinates), for checking third-party apps.
 /// `--tap X Y`: a pen tap (with realistic pressure and jitter) at global point (X, Y).
-final class SelfTest {
+final class SelfTest: NSObject {
     enum Mode {
         case window
         case stroke(CGPoint, PenTool)
@@ -26,7 +26,12 @@ final class SelfTest {
     private var window: NSWindow?
     private var monitor: Any?
     private var records: [[String: Any]] = []
+    private var strokeRecordCount = 0
     private var originalMouse = CGPoint.zero
+    private var ownButton: NSButton?
+    private var ownButtonPressed = false
+    private var windowClosed = false
+    private var finished = false
 
     // Raw pressures (0–2047) pressed during each simulated stroke.
     private let penRaw = [300, 500, 700, 900, 1100, 1300, 1500, 1700, 1900]
@@ -34,6 +39,7 @@ final class SelfTest {
 
     init(mode: Mode) {
         self.mode = mode
+        super.init()
     }
 
     func run() {
@@ -136,9 +142,20 @@ final class SelfTest {
         let size = NSSize(width: 560, height: 300)
         let frame = NSRect(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2,
                            width: size.width, height: size.height)
-        let w = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Afterlife self-test (a few seconds)"
-        w.contentView = TargetView()
+        w.isReleasedWhenClosed = false
+        let content = TargetView()
+        // Pen taps on this button and on the window's close button run AppKit tracking loops on the main
+        // thread, the situation that used to stall the driver.
+        let button = NSButton(title: "Tap target", target: self, action: #selector(ownButtonAction))
+        button.frame = NSRect(x: 20, y: 16, width: 130, height: 32)
+        content.addSubview(button)
+        ownButton = button
+        w.contentView = content
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: nil) {
+            [weak self] _ in self?.windowClosed = true
+        }
         w.acceptsMouseMovedEvents = true
         w.level = .floating
         w.makeKeyAndOrderFront(nil)
@@ -165,9 +182,36 @@ final class SelfTest {
         if let problem = unsafe(points: corners, within: area) { return abort(problem) }
         let reports = strokeReports(tool: .pen, start: penStart, raw: penRaw, step: 25)
             + strokeReports(tool: .eraser, start: eraserStart, raw: eraserRaw, step: 25)
-        driver.simulate(reports, model: model, interval: 0.025) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.finishWindowTest() }
+        guard let button = ownButton, let close = window.standardWindowButton(.closeButton) else { return }
+        let buttonPoint = Self.globalCenter(of: button)
+        let closePoint = Self.globalCenter(of: close)
+        if let problem = unsafe(points: [buttonPoint, closePoint], within: nil) { return abort(problem) }
+
+        // Watchdog off the main thread: if a tap deadlocks, still report and quit.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self, !self.finished else { return }
+            self.writeReport(["pass": false, "aborted": "Timed out: a pen tap on the app's own control stalled."])
+            exit(1)
         }
+
+        driver.simulate(reports, model: model, interval: 0.025) {
+            self.strokeRecordCount = self.records.count
+            self.driver.simulate(self.tapReports(at: buttonPoint), model: self.model) {
+                self.driver.simulate(self.tapReports(at: closePoint), model: self.model) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.finishWindowTest() }
+                }
+            }
+        }
+    }
+
+    @objc private func ownButtonAction() {
+        ownButtonPressed = true
+    }
+
+    private static func globalCenter(of view: NSView) -> CGPoint {
+        guard let window = view.window else { return .zero }
+        let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
+        return CGPoint(x: rect.midX, y: NSScreen.screens[0].frame.height - rect.midY)
     }
 
     private func record(_ e: NSEvent) {
@@ -200,6 +244,7 @@ final class SelfTest {
     }
 
     private func finishWindowTest() {
+        finished = true
         if let monitor { NSEvent.removeMonitor(monitor) }
         CGWarpMouseCursorPosition(originalMouse)
 
@@ -218,7 +263,7 @@ final class SelfTest {
         var tabletPoints = 0
         var plainDrags = 0
         var tilts = Set<String>()
-        for r in records {
+        for r in records.prefix(strokeRecordCount) {
             let type = r["type"] as? String
             if type == "tabletProximity", r["entering"] as? Bool == true, let p = r["pointer"] as? String {
                 tool = p
@@ -245,6 +290,8 @@ final class SelfTest {
             "pressureWithoutMovementIsTabletPoint": tabletPoints >= 2,
             "allDragsCarryTabletData": plainDrags == 0,
             "tilt": tilts == ["0.25,0.41"],
+            "penTapOnOwnButton": ownButtonPressed,
+            "penTapOnOwnCloseButton": windowClosed,
         ]
         let report: [String: Any] = [
             "pass": !checks.values.contains(false),

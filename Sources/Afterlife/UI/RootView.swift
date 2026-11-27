@@ -28,27 +28,29 @@ struct RootView: View {
     @ObservedObject var driver: DriverController
     @ObservedObject var store: SettingsStore
     @ObservedObject var permissions: PermissionsModel
-    @State private var pane: Pane? = .pen
+    @State private var pane: Pane = .pen
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $pane) {
+            // Plain buttons rather than List(selection:): reliable for both mouse clicks and pen taps.
+            VStack(alignment: .leading, spacing: 2) {
                 ForEach(Pane.allCases) { p in
-                    Label(p.title, systemImage: p.symbol).tag(Optional(p))
+                    SidebarRow(pane: p, selected: pane == p) { pane = p }
                 }
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
-            .safeAreaInset(edge: .bottom) {
+                Spacer(minLength: 12)
                 ConnectionBadge(connection: driver.connection, live: driver.live)
-                    .padding(12)
             }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
             VStack(spacing: 0) {
                 if !permissions.allGranted && pane != .status {
                     PermissionBanner { pane = .status }
                 }
                 Group {
-                    switch pane ?? .pen {
+                    switch pane {
                     case .pen: PenPane(driver: driver, store: store)
                     case .display: DisplayPane(driver: driver, store: store)
                     case .test: TestPane(driver: driver)
@@ -59,6 +61,28 @@ struct RootView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 620)
+    }
+}
+
+struct SidebarRow: View {
+    let pane: Pane
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(pane.title, systemImage: pane.symbol)
+                .font(.body.weight(selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(selected ? Color.accentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

@@ -109,7 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             w.setContentSize(NSSize(width: 960, height: 660))
             w.isReleasedWhenClosed = false
             w.delegate = self
-            w.center()
+            // Reopen where the user last put it; the first time, open on the screen with the pointer
+            // (the pen display when opened with the pen).
+            if !w.setFrameUsingName("AfterlifeSettings") {
+                let pointer = NSEvent.mouseLocation
+                let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+                if let visible = screen?.visibleFrame {
+                    w.setFrameOrigin(NSPoint(x: visible.midX - w.frame.width / 2, y: visible.midY - w.frame.height / 2))
+                }
+            }
+            w.setFrameAutosaveName("AfterlifeSettings")
             window = w
         }
         NSApp.setActivationPolicy(.regular)

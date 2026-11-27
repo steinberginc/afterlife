@@ -1,6 +1,33 @@
 import AfterlifeCore
 import AppKit
+import Combine
 import os
+
+/// A value shared between the main thread and the driver queue.
+final class Locked<Value> {
+    private var value: Value
+    private let lock = NSLock()
+
+    init(_ value: Value) { self.value = value }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func update(_ change: (inout Value) -> Void) {
+        lock.lock()
+        change(&value)
+        lock.unlock()
+    }
+}
 
 enum ConnectionState: Equatable {
     case searching
@@ -31,19 +58,33 @@ struct LiveState: Equatable {
 }
 
 /// Turns tablet reports into pointer, click, keyboard and scroll events according to the settings.
+///
+/// Threading: all pen handling runs on `queue`, a dedicated high-priority queue, so nothing the app's
+/// own UI does on the main thread (a button or menu tracking the pen, a window closing) can stall the
+/// pen. The main thread only publishes state for the UI. Settings and the display layout cross over as
+/// locked snapshots.
 final class DriverController: ObservableObject {
     @Published private(set) var connection: ConnectionState = .searching
     @Published private(set) var live = LiveState()
     @Published private(set) var displays: [DisplayInfo] = []
 
     let store: SettingsStore
-    private let device = HIDPenDevice()
+    private let queue = DispatchQueue(label: "com.steinberginc.afterlife.driver", qos: .userInteractive)
+    private lazy var device = HIDPenDevice(queue: queue)
     private let synth = EventSynthesizer()
     private let log = Logger(subsystem: "com.steinberginc.afterlife", category: "driver")
 
-    private var model: TabletModel?
-    private var latest = LiveState()
+    // Shared with the main thread.
+    private let settingsSnapshot: Locked<AfterlifeSettings>
+    private let displaysSnapshot = Locked<[DisplayInfo]>([])
+    private let liveSnapshot = Locked(LiveState())
+    private var settingsSubscription: AnyCancellable?
     private var publishTimer: Timer?
+    private let doubleClickInterval = NSEvent.doubleClickInterval
+
+    // Driver-queue state below this line.
+    private var model: TabletModel?
+    private var settings = AfterlifeSettings()
 
     private enum Control: Hashable { case tip, lower, upper }
 
@@ -75,7 +116,14 @@ final class DriverController: ObservableObject {
 
     init(store: SettingsStore) {
         self.store = store
+        settingsSnapshot = Locked(store.settings)
+        // @Published delivers the new value on change, on the main thread.
+        settingsSubscription = store.$settings.sink { [weak self] settings in
+            self?.settingsSnapshot.set(settings)
+        }
     }
+
+    // MARK: Main thread
 
     func start() {
         refreshDisplays()
@@ -83,53 +131,64 @@ final class DriverController: ObservableObject {
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.refreshDisplays() }
 
+        // These run on the driver queue.
         device.onAttach = { [weak self] model in
-            self?.model = model
-            self?.latest.maxPressure = model.maxPressure
-            self?.connection = .connected(model.name)
-            self?.log.notice("Attached \(model.name, privacy: .public)")
+            guard let self else { return }
+            self.model = model
+            self.liveSnapshot.update { $0.maxPressure = model.maxPressure }
+            self.log.notice("Attached \(model.name, privacy: .public)")
+            DispatchQueue.main.async { self.connection = .connected(model.name) }
         }
         device.onDetach = { [weak self] in
-            self?.leaveProximity()
-            self?.model = nil
-            self?.connection = .searching
-            self?.log.notice("Detached")
+            guard let self else { return }
+            self.leaveProximity()
+            self.model = nil
+            self.log.notice("Detached")
+            DispatchQueue.main.async { self.connection = .searching }
         }
         device.onReport = { [weak self] report in self?.handle(report) }
-        if let error = device.start() {
+
+        if let error = queue.sync(execute: { device.start() }) {
             connection = .error(error)
             log.error("\(error, privacy: .public)")
         }
 
-        publishTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-            guard let self, self.live != self.latest else { return }
-            self.live = self.latest
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let current = self.liveSnapshot.get()
+            if self.live != current { self.live = current }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        publishTimer = timer
     }
 
     func refreshDisplays() {
-        displays = Displays.all()
+        let all = Displays.all()
+        displays = all
+        displaysSnapshot.set(all)
     }
 
     /// Releases everything (used when the driver is disabled from the menu).
     func reset() {
-        leaveProximity()
+        queue.async { self.leaveProximity() }
     }
 
     // MARK: Simulation (self-test)
 
-    /// Feeds reports through the same path the tablet uses.
+    /// Feeds reports through the same path and queue the tablet uses. `completion` runs on the main thread.
     func simulate(_ reports: [[UInt8]], model: TabletModel, interval: TimeInterval = 0.012,
                   completion: @escaping () -> Void) {
-        self.model = model
         refreshDisplays()
-        var queue = reports
+        var pending = reports
         func next() {
-            guard !queue.isEmpty else { return completion() }
-            handle(queue.removeFirst())
-            DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: next)
+            guard !pending.isEmpty else { return DispatchQueue.main.async(execute: completion) }
+            handle(pending.removeFirst())
+            queue.asyncAfter(deadline: .now() + interval, execute: next)
         }
-        next()
+        queue.async {
+            self.model = model
+            next()
+        }
     }
 
     /// Tablet coordinates that map to a global screen point under the current settings.
@@ -142,18 +201,19 @@ final class DriverController: ObservableObject {
 
     /// The display the pen is currently mapped to.
     func targetDisplay() -> DisplayInfo? {
-        Displays.target(for: store.settings.display, in: displays)
+        Displays.target(for: settingsSnapshot.get().display, in: displaysSnapshot.get())
     }
 
     private func targetBounds() -> CGRect {
-        Displays.target(for: store.settings.display, in: displays)?.bounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        targetDisplay()?.bounds ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
     }
 
-    // MARK: Report handling
+    // MARK: Report handling (driver queue)
 
     private func handle(_ report: [UInt8]) {
+        dispatchPrecondition(condition: .onQueue(queue))
         guard let model else { return }
-        let settings = store.settings
+        settings = settingsSnapshot.get()
         guard settings.enabled else {
             leaveProximity()
             return
@@ -167,7 +227,7 @@ final class DriverController: ObservableObject {
             log.notice("Tool in range: \(newTool.rawValue, privacy: .public) (id 0x\(String(toolID, radix: 16), privacy: .public))")
             if inProximity && newTool != tool { leaveProximity() }
             tool = newTool
-            latest.tool = newTool
+            liveSnapshot.update { $0.tool = newTool }
         case .sample(let sample):
             process(sample, model: model, settings: settings)
         }
@@ -228,11 +288,11 @@ final class DriverController: ObservableObject {
         }
         if !posted { move(to: point) }
 
-        latest = LiveState(
+        liveSnapshot.set(LiveState(
             inProximity: true, tool: tool, rawPressure: raw, maxPressure: model.maxPressure,
             appliedPressure: tipContact ? pressure : 0, tipDown: tipContact,
             lowerPressed: lower, upperPressed: upper, tiltX: tiltX, tiltY: tiltY
-        )
+        ))
     }
 
     // MARK: Actions
@@ -289,7 +349,7 @@ final class DriverController: ObservableObject {
 
     private func move(to point: CGPoint) {
         if let last = panLast {
-            let speed = store.settings.panSpeed
+            let speed = settings.panSpeed
             let dx = (point.x - last.x) * speed + panRemainder.dx
             let dy = (point.y - last.y) * speed + panRemainder.dy
             let ix = dx.rounded(.towardZero), iy = dy.rounded(.towardZero)
@@ -341,7 +401,7 @@ final class DriverController: ObservableObject {
     private func registerClick(at point: CGPoint) -> Int64 {
         let now = ProcessInfo.processInfo.systemUptime
         let near = hypot(point.x - lastClickPoint.x, point.y - lastClickPoint.y) < 6
-        clickCount = (now - lastClickTime < NSEvent.doubleClickInterval && near) ? clickCount + 1 : 1
+        clickCount = (now - lastClickTime < doubleClickInterval && near) ? clickCount + 1 : 1
         lastClickTime = now
         lastClickPoint = point
         return clickCount
@@ -366,6 +426,6 @@ final class DriverController: ObservableObject {
         synth.proximityMouse(entering: false, tool: tool, at: point, delta: .zero)
         log.notice("Proximity leave: \(self.tool.rawValue, privacy: .public)")
         inProximity = false
-        latest = LiveState(tool: tool, maxPressure: latest.maxPressure)
+        liveSnapshot.update { $0 = LiveState(tool: tool, maxPressure: $0.maxPressure) }
     }
 }
